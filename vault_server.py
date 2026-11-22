@@ -40,18 +40,54 @@ def fail(msg, code=502):
     abort(Response(msg, code))
 
 
+# Discord rate limits apply across concurrent requests. Keep one shared
+# cooldown so the magnet and social upload workers cannot keep hitting the
+# same bucket while another request is waiting out a 429.
+_dc_rate_lock = threading.Lock()
+_dc_rate_until = 0.0
+
+
+def _wait_dc_cooldown():
+    while True:
+        with _dc_rate_lock:
+            delay = _dc_rate_until - time.monotonic()
+        if delay <= 0:
+            return
+        time.sleep(min(delay, 30))
+
+
+def _apply_dc_cooldown(seconds):
+    global _dc_rate_until
+    until = time.monotonic() + max(0.5, float(seconds)) + 0.5
+    with _dc_rate_lock:
+        _dc_rate_until = max(_dc_rate_until, until)
+
+
 def dc(method, path, **kw):
     if not CH:
         fail("Not set up yet.", 400)
-    for _ in range(8):
+    last_retry = 1.0
+    for attempt in range(12):
+        _wait_dc_cooldown()
         r = S.request(method, API + path, timeout=300, **kw)
         if r.status_code == 429:
-            time.sleep(r.json().get("retry_after", 1) + 0.25)
+            try:
+                body = r.json()
+                last_retry = float(body.get("retry_after", 1))
+                # Discord may mark a route as globally rate limited.
+                if body.get("global"):
+                    last_retry = max(last_retry, 1.0)
+            except (ValueError, TypeError):
+                try:
+                    last_retry = float(r.headers.get("Retry-After", 1))
+                except (ValueError, TypeError):
+                    last_retry = 1.0
+            _apply_dc_cooldown(last_retry)
             continue
         if not r.ok:
             fail(f"Discord {r.status_code}: {r.text[:140]}")
         return r
-    fail("Rate limited, try again in a minute", 429)
+    fail(f"Discord rate limit persisted after retries (last retry_after={last_retry:.2f}s).", 429)
 
 
 @app.get("/")
