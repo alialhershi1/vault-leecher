@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from flask import Flask, Response, abort, jsonify, request
+import requests
 
 import vault_server as V   # token, channel and the 9 MB chunk size only
 
@@ -23,6 +24,7 @@ DL = os.path.join(HERE, "leech_tmp")      # temporary download folder, emptied a
 PORT = int(os.environ.get("LEECH_PORT") or os.environ.get("PORT") or 8790)   # hosts like Render set PORT themselves
 app = Flask(__name__)
 AES = None
+DISCORD_READY = False
 JOBS, ORDER, Q = {}, [], queue.Queue()
 LOCK = threading.Lock()
 
@@ -265,6 +267,43 @@ def need():
         abort(401)
 
 
+@app.get("/api/status")
+def status():
+    return jsonify(ready=DISCORD_READY)
+
+
+@app.post("/api/config")
+def configure_discord():
+    global DISCORD_READY
+    need()
+    data = request.get_json(silent=True) or {}
+    token = str(data.get("token", "")).strip()
+    channel = str(data.get("channel", "")).strip()
+    if token.lower().startswith("bot "):
+        token = token[4:].strip()
+    if not token or not channel.isdigit():
+        return "Enter a Discord bot token and numeric channel ID.", 400
+    try:
+        response = requests.get(
+            f"{V.API}/channels/{channel}",
+            headers={"Authorization": "Bot " + token, "User-Agent": V.S.headers.get("User-Agent", "VaultLeech/1.0")},
+            timeout=25,
+        )
+    except requests.RequestException as exc:
+        return "Could not reach Discord: " + str(exc)[:250], 502
+    if not response.ok:
+        return f"Discord rejected the token/channel (HTTP {response.status_code}). Check the bot token, channel ID, and bot access.", 400
+    try:
+        channel_data = response.json()
+    except ValueError:
+        return "Discord returned an unreadable response.", 502
+    if str(channel_data.get("id", "")) != channel:
+        return "Discord returned a different channel ID.", 400
+    V.apply(token, channel)
+    DISCORD_READY = True
+    return jsonify(ready=True, channel=channel)
+
+
 def pub(j):
     return {k: j.get(k) for k in ("id", "name", "status", "pct", "speed", "eta", "error", "files", "size")}
 
@@ -357,6 +396,13 @@ button.g{background:none;color:var(--r);border:1px solid var(--l);margin:0;paddi
 .bar{height:6px;background:var(--l);border-radius:3px;overflow:hidden;margin:8px 0 4px}.bar i{display:block;height:100%;background:var(--a);width:0}
 .j{display:flex;gap:10px;justify-content:space-between;align-items:flex-start}</style>
 <main><h1>Vault leech</h1><p>Paste a magnet or download link. The server downloads it and puts it straight into your vault.</p>
+<div class=b id=setup>
+<h2 style="font-size:18px;margin:0 0 8px">Connect your Discord vault</h2>
+<p class=s>Enter the bot token and channel ID used by your PC Vault. The token is sent over HTTPS and held in server memory for this running instance.</p>
+<input id=discordToken type=password placeholder="Discord bot token" autocomplete=off>
+<input id=discordChannel placeholder="Discord channel ID" inputmode=numeric style="margin-top:8px">
+<button id=connect>Connect vault</button><div id=setupMsg class=s style="margin-top:8px"></div>
+</div>
 <div class=b><input id=l placeholder="magnet:?xt=... or https://..." autocomplete=off><button id=add>Add</button><div id=m class=s style="margin-top:8px"></div></div>
 <div id=list></div>
 <h2 style="font-size:19px;margin:26px 0 8px">YouTube / Instagram</h2>
@@ -369,6 +415,8 @@ async function api(p,o={}){if(!K){K=prompt('Access key')||'';localStorage.setIte
 const r=await fetch(p,{...o,headers:{'Content-Type':'application/json','X-Key':K}});
 if(r.status===401){localStorage.removeItem('lk');K='';throw new Error('Wrong access key')}
 if(!r.ok)throw new Error(await r.text());return r}
+async function checkSetup(){try{const j=await(await fetch('/api/status')).json();$('#setupMsg').textContent=j.ready?'Discord vault connected.':'Connect your Discord bot to enable uploads.'}catch(e){$('#setupMsg').textContent=e.message}}
+$('#connect').onclick=async()=>{const token=$('#discordToken').value.trim(),channel=$('#discordChannel').value.trim();$('#setupMsg').textContent='Checking Discord…';try{await api('/api/config',{method:'POST',body:JSON.stringify({token,channel})});$('#discordToken').value='';$('#setupMsg').textContent='Connected. Leech is ready.';load();loadSocial()}catch(e){$('#setupMsg').textContent=e.message}};
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
 const lab={queued:'Waiting',downloading:'Downloading',uploading:'Sending to vault',done:'Done, it is in your vault',error:'Failed',cancelled:'Cancelled'};
 async function load(){try{const js=await(await api('/api/jobs')).json(),box=$('#list');box.replaceChildren();
@@ -390,7 +438,7 @@ $('#socialAdd').onclick=async()=>{const v=$('#socialLink').value.trim();if(!v)re
 $('#socialLink').onkeydown=e=>{if(e.key==='Enter')$('#socialAdd').click()};
 $('#add').onclick=async()=>{const v=$('#l').value.trim();if(!v)return;try{await api('/api/add',{method:'POST',body:JSON.stringify({link:v})});$('#l').value='';$('#m').textContent='';load()}catch(e){$('#m').textContent=e.message}};
 $('#l').onkeydown=e=>{if(e.key==='Enter')$('#add').click()};
-load();loadSocial();setInterval(()=>{load();loadSocial()},2500);
+checkSetup();load();loadSocial();setInterval(()=>{load();loadSocial();checkSetup()},2500);
 </script></html>"""
 
 
@@ -407,17 +455,6 @@ def validate_pc_vault_contract(password):
             "Vault format mismatch: the PC Vault requires 9 MiB chunks. "
             "Check vault_server.py; no files have been uploaded."
         )
-    if not getattr(V, "CH", ""):
-        raise RuntimeError(
-            "Discord vault channel is not configured. Set DISCORD_TOKEN and "
-            "DISCORD_CHANNEL in Render (or configure vault_server.py)."
-        )
-    auth = V.S.headers.get("Authorization", "")
-    if not auth.startswith("Bot "):
-        raise RuntimeError(
-            "Discord bot token is not configured. Set DISCORD_TOKEN in Render."
-        )
-
     # Verify the exact PC Vault key derivation and AES-GCM envelope locally.
     key = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
@@ -432,31 +469,8 @@ def validate_pc_vault_contract(password):
     if probe.decrypt(encrypted[:12], encrypted[12:], None) != sample:
         raise RuntimeError("PC Vault encryption compatibility check failed.")
 
-    # Confirm the configured bot/channel using the underlying HTTP response.
-    # V.dc() converts failures into Werkzeug HTTPException objects, which can
-    # obscure Discord's useful status/body during process startup on Render.
-    try:
-        response = V.S.get(f"{V.API}/channels/{V.CH}", timeout=30)
-    except Exception as exc:
-        raise RuntimeError(
-            f"Discord channel check could not connect ({type(exc).__name__}): {exc}"
-        ) from exc
-    if not response.ok:
-        detail = (response.text or response.reason or "empty response").strip()
-        raise RuntimeError(
-            f"Discord channel check failed: HTTP {response.status_code}: {detail[:500]}"
-        )
-    try:
-        channel = response.json()
-    except ValueError as exc:
-        raise RuntimeError(
-            f"Discord channel check returned invalid JSON (HTTP {response.status_code})."
-        ) from exc
-    if str(channel.get("id", "")) != str(V.CH):
-        raise RuntimeError(
-            "Discord returned a response, but it did not match DISCORD_CHANNEL. "
-            "Check that the channel ID is correct and the bot can access it."
-        )
+    # Discord credentials are checked by the website setup form. This lets
+    # Render boot even when an old token has expired or has been rotated.
     return AESGCM(key)
 
 
@@ -483,6 +497,17 @@ def main():
         if not detail:
             detail = repr(e)
         sys.exit("PC Vault compatibility check failed: " + detail[:700])
+    global DISCORD_READY
+    if V.CH and V.S.headers.get("Authorization", "").startswith("Bot "):
+        try:
+            check = V.S.get(f"{V.API}/channels/{V.CH}", timeout=15)
+            DISCORD_READY = bool(check.ok and str(check.json().get("id", "")) == str(V.CH))
+            if not DISCORD_READY:
+                print(f"Discord credentials need setup in the website (HTTP {check.status_code}).")
+        except Exception as exc:
+            print(f"Discord credentials need setup in the website ({type(exc).__name__}).")
+    else:
+        print("Discord credentials need setup in the website.")
     if not shutil.which("aria2c"):
         sys.exit("aria2 is not installed. On Debian/Ubuntu/Mint:  sudo apt install aria2")
     os.makedirs(DL, exist_ok=True)
