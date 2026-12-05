@@ -432,12 +432,30 @@ def validate_pc_vault_contract(password):
     if probe.decrypt(encrypted[:12], encrypted[12:], None) != sample:
         raise RuntimeError("PC Vault encryption compatibility check failed.")
 
-    # Confirm that the configured bot can actually access the selected channel.
-    channel = V.dc("GET", f"/channels/{V.CH}").json()
+    # Confirm the configured bot/channel using the underlying HTTP response.
+    # V.dc() converts failures into Werkzeug HTTPException objects, which can
+    # obscure Discord's useful status/body during process startup on Render.
+    try:
+        response = V.S.get(f"{V.API}/channels/{V.CH}", timeout=30)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Discord channel check could not connect ({type(exc).__name__}): {exc}"
+        ) from exc
+    if not response.ok:
+        detail = (response.text or response.reason or "empty response").strip()
+        raise RuntimeError(
+            f"Discord channel check failed: HTTP {response.status_code}: {detail[:500]}"
+        )
+    try:
+        channel = response.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Discord channel check returned invalid JSON (HTTP {response.status_code})."
+        ) from exc
     if str(channel.get("id", "")) != str(V.CH):
         raise RuntimeError(
-            "Discord did not confirm the configured vault channel. "
-            "Check DISCORD_TOKEN and DISCORD_CHANNEL."
+            "Discord returned a response, but it did not match DISCORD_CHANNEL. "
+            "Check that the channel ID is correct and the bot can access it."
         )
     return AESGCM(key)
 
