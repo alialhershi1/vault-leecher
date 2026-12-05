@@ -450,7 +450,21 @@ def main():
     try:
         AES = validate_pc_vault_contract(pw)
     except Exception as e:
-        sys.exit("PC Vault compatibility check failed: " + str(e))
+        # Werkzeug HTTPException objects created by abort(Response(...)) have
+        # an empty str(); unwrap their response so startup failures retain the
+        # actual Discord/API status and message in Render logs.
+        detail = str(e).strip()
+        if not detail and hasattr(e, "get_response"):
+            try:
+                response = e.get_response()
+                detail = response.get_data(as_text=True).strip()
+                if not detail:
+                    detail = f"HTTP {response.status_code}"
+            except Exception:
+                detail = ""
+        if not detail:
+            detail = repr(e)
+        sys.exit("PC Vault compatibility check failed: " + detail[:700])
     if not shutil.which("aria2c"):
         sys.exit("aria2 is not installed. On Debian/Ubuntu/Mint:  sudo apt install aria2")
     os.makedirs(DL, exist_ok=True)
