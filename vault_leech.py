@@ -89,14 +89,16 @@ def run(job):
     os.makedirs(d, exist_ok=True)
     try:
         job["status"] = "downloading"
-        # Use a fresh, per-job DHT routing table instead of aria2's shared home cache.
-        # This avoids stale/corrupt dht.dat files and keeps cache data out of downloads.
-        dht_path = os.path.join("/tmp", "vault-leech-dht-" + job["id"] + ".dat")
-        try:
-            os.remove(dht_path)
-        except FileNotFoundError:
-            pass
-        cmd = ["aria2c", "--dht-file-path=" + dht_path, "--dir=" + d, "--seed-time=0", "--summary-interval=2",
+        # Give aria2 a private HOME/cache for this job. Do not pass a DHT
+        # file that does not yet contain a valid routing table: aria2 versions
+        # that eagerly deserialize it can fail before tracker discovery starts.
+        dht_home = os.path.join("/tmp", "vault-leech-aria2-" + job["id"])
+        os.makedirs(os.path.join(dht_home, ".cache", "aria2"), exist_ok=True)
+        os.makedirs(os.path.join(dht_home, ".aria2"), exist_ok=True)
+        aria_env = os.environ.copy()
+        aria_env["HOME"] = dht_home
+        aria_env["XDG_CACHE_HOME"] = os.path.join(dht_home, ".cache")
+        cmd = ["aria2c", "--dir=" + d, "--seed-time=0", "--summary-interval=2",
                "--console-log-level=notice", "--show-console-readout=true",
                "--file-allocation=none", "--max-connection-per-server=8", "--split=8",
                "--bt-max-peers=100", "--enable-dht=true", "--enable-peer-exchange=true",
@@ -106,7 +108,7 @@ def run(job):
         # aria2 refreshes its progress display with carriage returns, not just newlines.
         # Read both delimiters so progress and tracker/metadata diagnostics reach the UI.
         job["proc"] = p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                           text=True, bufsize=1)
+                                           text=True, bufsize=1, env=aria_env)
         tail, line = [], ""
         while True:
             ch = p.stdout.read(1)
@@ -179,10 +181,7 @@ def run(job):
         job["status"], job["error"] = "error", str(e)[:1100]
     finally:
         job["proc"] = None
-        try:
-            os.remove(os.path.join("/tmp", "vault-leech-dht-" + job["id"] + ".dat"))
-        except FileNotFoundError:
-            pass
+        shutil.rmtree(os.path.join("/tmp", "vault-leech-aria2-" + job["id"]), ignore_errors=True)
         shutil.rmtree(d, ignore_errors=True)
 
 
