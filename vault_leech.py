@@ -89,7 +89,14 @@ def run(job):
     os.makedirs(d, exist_ok=True)
     try:
         job["status"] = "downloading"
-        cmd = ["aria2c", "--dir=" + d, "--seed-time=0", "--summary-interval=2",
+        # Use a fresh, per-job DHT routing table instead of aria2's shared home cache.
+        # This avoids stale/corrupt dht.dat files and keeps cache data out of downloads.
+        dht_path = os.path.join("/tmp", "vault-leech-dht-" + job["id"] + ".dat")
+        try:
+            os.remove(dht_path)
+        except FileNotFoundError:
+            pass
+        cmd = ["aria2c", "--dht-file-path=" + dht_path, "--dir=" + d, "--seed-time=0", "--summary-interval=2",
                "--console-log-level=notice", "--show-console-readout=true",
                "--file-allocation=none", "--max-connection-per-server=8", "--split=8",
                "--bt-max-peers=100", "--enable-dht=true", "--enable-peer-exchange=true",
@@ -172,6 +179,10 @@ def run(job):
         job["status"], job["error"] = "error", str(e)[:1100]
     finally:
         job["proc"] = None
+        try:
+            os.remove(os.path.join("/tmp", "vault-leech-dht-" + job["id"] + ".dat"))
+        except FileNotFoundError:
+            pass
         shutil.rmtree(d, ignore_errors=True)
 
 
