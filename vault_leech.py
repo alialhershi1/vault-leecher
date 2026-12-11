@@ -144,12 +144,27 @@ def run(job):
         if not files:
             raise RuntimeError("Nothing was downloaded.")
         files.sort()
+        job["file_options"] = [
+            {"index": i, "name": os.path.relpath(fp, d).replace(os.sep, "/"),
+             "size": os.path.getsize(fp)}
+            for i, fp in enumerate(files)
+        ]
+        job.update(status="awaiting_selection", pct=0, speed="", eta="",
+                   name=f"{len(files)} downloaded files")
+        job["selection_event"].wait()
+        if job["cancel"]:
+            raise Cancelled()
+        chosen = set(job.get("selected_indexes", []))
+        files = [fp for i, fp in enumerate(files) if i in chosen]
+        if not files:
+            raise RuntimeError("No files were selected for upload.")
         total = sum(os.path.getsize(f) for f in files)
-        job.update(status="uploading", pct=0, speed="", eta="", name=os.path.basename(files[0]) if len(files) == 1 else f"{len(files)} files")
+        job.update(status="uploading", pct=0,
+                   name=os.path.basename(files[0]) if len(files) == 1 else f"{len(files)} selected files")
         done = 0
         for fp in files:
             done += put_file(fp, os.path.basename(fp), job, done, total)
-            os.remove(fp)   # free the disk as soon as each file is in the vault
+            os.remove(fp)   # free the disk as soon as each selected file is in the vault
         job.update(status="done", pct=100, files=len(files), size=total)
     except Cancelled:
         job["status"] = "cancelled"
@@ -305,7 +320,7 @@ def configure_discord():
 
 
 def pub(j):
-    return {k: j.get(k) for k in ("id", "name", "status", "pct", "speed", "eta", "error", "files", "size")}
+    return {k: j.get(k) for k in ("id", "name", "status", "pct", "speed", "eta", "error", "files", "size", "file_options")}
 
 
 @app.post("/api/add")
@@ -314,7 +329,7 @@ def add():
     link = str((request.get_json(silent=True) or {}).get("link", "")).strip()
     if not (link.startswith("magnet:?") or re.match(r"https?://", link)):
         return "Paste a magnet link or an http(s) link.", 400
-    job = {"id": secrets.token_hex(4), "link": link, "name": guess_name(link), "status": "queued", "pct": 0, "cancel": False}
+    job = {"id": secrets.token_hex(4), "link": link, "name": guess_name(link), "status": "queued", "pct": 0, "cancel": False, "selection_event": threading.Event()}
     with LOCK:
         JOBS[job["id"]] = job
         ORDER.insert(0, job["id"])
@@ -370,11 +385,31 @@ def jobs():
     return jsonify([pub(JOBS[i]) for i in ORDER if i in JOBS])
 
 
+@app.post("/api/select/<jid>")
+def select_files(jid):
+    need()
+    j = JOBS.get(jid) or abort(404)
+    if j.get("status") != "awaiting_selection":
+        return "This job is not waiting for file selection.", 409
+    data = request.get_json(silent=True) or {}
+    indexes = data.get("indexes")
+    options = j.get("file_options", [])
+    if not isinstance(indexes, list) or not indexes:
+        return "Select at least one file before confirming.", 400
+    if any(type(i) is not int or i < 0 or i >= len(options) for i in indexes):
+        return "The selection contains an invalid file.", 400
+    j["selected_indexes"] = sorted(set(indexes))
+    j["selection_event"].set()
+    return jsonify(accepted=True, selected=len(j["selected_indexes"]))
+
+
 @app.post("/api/cancel/<jid>")
 def cancel(jid):
     need()
     j = JOBS.get(jid) or abort(404)
     j["cancel"] = True
+    if j.get("selection_event"):
+        j["selection_event"].set()
     p = j.get("proc")
     if p:
         try:
@@ -385,7 +420,7 @@ def cancel(jid):
 
 
 PAGE = """<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Vault leech</title>
-<style>:root{--bg:#0c121b;--p:#141d2a;--l:#243246;--t:#e7edf5;--m:#8796ab;--a:#6fd3c4;--r:#ff7a7a}*{box-sizing:border-box}
+<style>.pick-panel{margin-top:12px;padding-top:10px;border-top:1px solid var(--l)}.pick-row{display:flex;gap:9px;align-items:flex-start;padding:7px 0;overflow-wrap:anywhere;color:var(--t);font-size:13px}.pick-row input{width:auto;margin:3px 0 0;flex:none}.pick-panel button:disabled{opacity:.65;cursor:wait}:root{--bg:#0c121b;--p:#141d2a;--l:#243246;--t:#e7edf5;--m:#8796ab;--a:#6fd3c4;--r:#ff7a7a}*{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--t);font:15px/1.5 system-ui,sans-serif}main{max-width:720px;margin:0 auto;padding:20px 16px 60px}
 h1{font:600 26px ui-serif,Georgia,serif;margin:6px 0 4px}p{color:var(--m);margin:0 0 18px}
 .b{background:var(--p);border:1px solid var(--l);border-radius:12px;padding:14px;margin-bottom:14px}
@@ -410,7 +445,8 @@ button.g{background:none;color:var(--r);border:1px solid var(--l);margin:0;paddi
 <div class=b><input id=socialLink placeholder="https://youtu.be/... or https://www.instagram.com/reel/..." autocomplete=off><button id=socialAdd>Download video</button><div id=socialMsg class=s style="margin-top:8px"></div></div>
 <div id=socialList></div></main>
 <script>
-const $=s=>document.querySelector(s);let K=localStorage.getItem('lk')||'';
+const $=s=>document.querySelector(s);let K=localStorage.getItem('lk')||'';const selectionState={};
+const bytes=n=>{if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<u.length-1);return n.toFixed(1)+' '+u[i]};
 async function api(p,o={}){if(!K){K=prompt('Access key')||'';localStorage.setItem('lk',K)}
 const r=await fetch(p,{...o,headers:{'Content-Type':'application/json','X-Key':K}});
 if(r.status===401){localStorage.removeItem('lk');K='';throw new Error('Wrong access key')}
@@ -418,14 +454,33 @@ if(!r.ok)throw new Error(await r.text());return r}
 async function checkSetup(){try{const j=await(await fetch('/api/status')).json();$('#setupMsg').textContent=j.ready?'Discord vault connected.':'Connect your Discord bot to enable uploads.'}catch(e){$('#setupMsg').textContent=e.message}}
 $('#connect').onclick=async()=>{const token=$('#discordToken').value.trim(),channel=$('#discordChannel').value.trim();$('#setupMsg').textContent='Checking Discord…';try{await api('/api/config',{method:'POST',body:JSON.stringify({token,channel})});$('#discordToken').value='';$('#setupMsg').textContent='Connected. Leech is ready.';load();loadSocial()}catch(e){$('#setupMsg').textContent=e.message}};
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
-const lab={queued:'Waiting',downloading:'Downloading',uploading:'Sending to vault',done:'Done, it is in your vault',error:'Failed',cancelled:'Cancelled'};
+const lab={queued:'Waiting',downloading:'Downloading',awaiting_selection:'Choose files to upload',uploading:'Sending selected files to vault',done:'Done, it is in your vault',error:'Failed',cancelled:'Cancelled'};
 async function load(){try{const js=await(await api('/api/jobs')).json(),box=$('#list');box.replaceChildren();
 for(const j of js){const b=el('div','b'),row=el('div','j'),left=el('div'),n=el('div','n',j.name);
 const act=['queued','downloading','uploading'].includes(j.status);
 const s=el('div','s'+(j.status==='error'?' e':''),(lab[j.status]||j.status)+(act&&j.status!=='queued'?' · '+j.pct+'%':'')+(j.speed?' · '+j.speed:'')+(j.eta?' · '+j.eta+' left':'')+(j.error?' · '+j.error:''));
 const bar=el('div','bar'),i=el('i');i.style.width=(j.status==='done'?100:j.pct||0)+'%';bar.append(i);left.append(n,bar,s);row.append(left);
 if(act){const c=el('button','g','Cancel');c.onclick=()=>api('/api/cancel/'+j.id,{method:'POST'}).then(load);row.append(c)}
-b.append(row);box.append(b)}}catch(e){$('#m').textContent=e.message}}
+b.append(row);
+if(j.status==='awaiting_selection'){
+  const panel=el('div','pick-panel'),hint=el('div','s','Select the files you want in your vault, then confirm. Nothing uploads before confirmation.');
+  panel.append(hint);
+  if(!selectionState[j.id])selectionState[j.id]={};
+  for(const f of (j.file_options||[])){
+    const line=el('label','pick-row'),cb=document.createElement('input');
+    cb.type='checkbox';cb.checked=selectionState[j.id][f.index]===undefined?true:selectionState[j.id][f.index];
+    cb.onchange=()=>{selectionState[j.id][f.index]=cb.checked};
+    line.append(cb,document.createTextNode(' '+f.name+' · '+bytes(f.size)));panel.append(line);
+  }
+  const confirm=el('button','','Confirm upload');
+  confirm.onclick=async()=>{const indexes=(j.file_options||[]).filter(f=>selectionState[j.id][f.index]===undefined||selectionState[j.id][f.index]).map(f=>f.index);
+    confirm.disabled=true;confirm.textContent='Confirming…';
+    try{await api('/api/select/'+j.id,{method:'POST',body:JSON.stringify({indexes})});delete selectionState[j.id];load()}
+    catch(e){confirm.disabled=false;confirm.textContent='Confirm upload';$('#m').textContent=e.message}
+  };
+  panel.append(confirm);b.append(panel);
+}
+box.append(b)}}catch(e){$('#m').textContent=e.message}}
 
 async function loadSocial(){try{const js=await(await api('/api/social/jobs')).json(),box=$('#socialList');box.replaceChildren();
 for(const j of js){const b=el('div','b'),row=el('div','j'),left=el('div'),n=el('div','n',j.name);
