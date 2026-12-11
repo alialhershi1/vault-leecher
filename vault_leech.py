@@ -103,7 +103,7 @@ def run(job):
                "--file-allocation=none", "--max-connection-per-server=8", "--split=8",
                "--bt-max-peers=100", "--enable-dht=false", "--enable-peer-exchange=true",
                "--bt-enable-lpd=false",
-               "--bt-tracker=udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce",
+               "--bt-tracker=http://tracker.openbittorrent.com:80/announce,https://tracker.tamersunion.org:443/announce,http://tracker.gbitt.info:80/announce",
                "--bt-tracker-connect-timeout=15", "--bt-tracker-timeout=30",
                "--connect-timeout=15", "--timeout=60", "--follow-torrent=true",
                "--auto-file-renaming=false", "--allow-overwrite=true", "--bt-stop-timeout=900", job["link"]]
